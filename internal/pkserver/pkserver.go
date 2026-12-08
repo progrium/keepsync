@@ -19,6 +19,7 @@ import (
 	"perkeep.org/pkg/auth"
 	"perkeep.org/pkg/blob"
 	"perkeep.org/pkg/client"
+	"perkeep.org/pkg/health"
 	"perkeep.org/pkg/jsonsign"
 	"perkeep.org/pkg/schema"
 	"perkeep.org/pkg/serverinit"
@@ -154,6 +155,7 @@ type Server struct {
 	roots      roots // handler prefixes, for node scopes
 	ln         *pipeListener
 	hs         *http.Server
+	health     *health.Monitor // perkeepd's background checks
 	shutdown   interface{ Close() error }
 	owner      *http.Client   // owner access to any handler
 	bs         *client.Client // the primary blob storage, with owner access
@@ -231,9 +233,14 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 		s.Close()
 		return nil, err
 	}
+	// Give perkeepd a health monitor of our own, so that we can end its
+	// startup phase below, as standalone perkeepd does.
+	s.health = health.New()
+	pkconf.SetHealth(s.health)
 	mux := http.NewServeMux()
 	s.shutdown, err = pkconf.InstallHandlers(mux, baseURL)
 	if err != nil {
+		s.Close()
 		return nil, fmt.Errorf("pkserver: starting perkeepd: %w", err)
 	}
 
@@ -279,6 +286,11 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 			s.ln.push(&grantConn{Conn: conn, grant: nodeGrant, peer: peer})
 		})
 	}
+	// Until startup ends, no health check runs, and a scheduled check that
+	// has never run reports its next run as now. That changes the status on
+	// every read, and perkeepd's status loop, which only sleeps when the
+	// status is unchanged, then spins a whole core (#12).
+	s.health.EndStartup()
 	return s, nil
 }
 
@@ -414,6 +426,10 @@ func (s *Server) Close() error {
 	var errs []error
 	if s.hs != nil {
 		errs = append(errs, s.hs.Close())
+	}
+	// Stop the health checks before the storage they use.
+	if s.health != nil {
+		errs = append(errs, s.health.Close())
 	}
 	if s.shutdown != nil {
 		errs = append(errs, s.shutdown.Close())
