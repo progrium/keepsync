@@ -90,6 +90,42 @@ func TestInitIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestHealthStartupEnds checks that Start ends the startup phase of
+// perkeepd's health monitor. Until it does, a check that has never run
+// reports a new next run time on every read, and perkeepd's status loop,
+// which only sleeps when the status is unchanged, spins a core (#12).
+func TestHealthStartupEnds(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.srv.URL()+"/status/status.json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.srv.owner.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status: %s", res.Status)
+	}
+	var st struct {
+		Health *struct {
+			Starting bool `json:"starting"`
+		} `json:"health"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Health == nil {
+		t.Fatal("status has no health")
+	}
+	if st.Health.Starting {
+		t.Fatal("perkeepd's health monitor is still starting")
+	}
+}
+
 func TestSignPathsAndDurability(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
