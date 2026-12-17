@@ -240,3 +240,23 @@ func TestRelativePathRefused(t *testing.T) {
 		t.Error("created Demo in the node's working directory")
 	}
 }
+
+// TestKeepNow checks that keep now keeps a file still in grace, and
+// reports a folder that is not kept.
+func TestKeepNow(t *testing.T) {
+	tn := newTestNode(t, func(pk *fake.Perkeep) api.BlobPutter { return pk })
+	if _, err := tn.keepNow(tn.ctx, KeepNowParams{Folder: "docs"}); err == nil || !strings.Contains(err.Error(), "not kept") {
+		t.Fatalf("keep now on an unkept folder: %v", err)
+	}
+	writeOld(t, filepath.Join(tn.dir, "new.txt"), "fresh", time.Minute)
+	tn.keep(t)
+	var res KeepNowResult
+	waitFor(t, "the keeper to start", func() bool {
+		var err error
+		res, err = tn.keepNow(tn.ctx, KeepNowParams{Folder: "docs", Path: "new.txt"})
+		return err == nil
+	})
+	if res.Files != 1 || len(res.Kept) != 1 || res.Kept[0] != "new.txt" {
+		t.Fatalf("keep now: %+v", res)
+	}
+}

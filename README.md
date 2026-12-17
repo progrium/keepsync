@@ -180,6 +180,15 @@ keepsync keep status docs      # counts: in grace, kept, lagging, expirable
 keepsync keep status docs -v   # every file, with when it will be kept or expire
 ```
 
+To keep files now instead of waiting out the grace period, such as before a risky change:
+
+```sh
+keepsync keep now docs           # every unkept file in the folder
+keepsync keep now docs reports   # one file or directory
+```
+
+It skips excluded files and never claims a copy older than the archive's. It runs after any pass already running, and Ctrl-C stops it; what was kept by then stays kept.
+
 #### Unkeep
 
 ```sh

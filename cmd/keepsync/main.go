@@ -50,6 +50,7 @@ Node:
   keep <folder> [--grace 48h] [--max-defer 7d] [--expire 30d]
                                        mark a folder kept
   keep status <folder> [-v]            files in grace, kept, expirable
+  keep now <folder> [<path>]           keep unkept files now, skipping grace
   unkeep <folder>                      stop keeping a folder; the archive stays
   conflicts                            list conflict copies and hook state
   conflicts resolve <path>             run the conflict hook now, on this node
@@ -166,6 +167,9 @@ func run(e *env, args []string) error {
 	case "keep":
 		if len(rest) > 0 && rest[0] == "status" {
 			return e.keepStatus(rest[1:])
+		}
+		if len(rest) > 0 && rest[0] == "now" {
+			return e.keepNow(rest[1:])
 		}
 		return e.keep(rest)
 	case "gateway":
