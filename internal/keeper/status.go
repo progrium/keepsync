@@ -3,6 +3,7 @@ package keeper
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/progrium/keepsync/internal/api"
@@ -77,15 +78,19 @@ func (s Status) Counts() map[State]int {
 // content is the kept version; the server already has a kept version's
 // blobs, so normally nothing is sent. It works on any member node, keeper
 // or not.
+//
+// It does not wait for a running pass. The kept tree comes from the server,
+// so during a long pass (the first pass of a large folder uploads every
+// file) the kept count grows as the pass claims files and the rest show as
+// due.
 func (k *Keeper) Status(ctx context.Context) (Status, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	st := Status{Policy: k.policy}
+	pol, cache, dirty := k.snapshot()
+	st := Status{Policy: pol}
 	files, err := k.walk()
 	if err != nil {
 		return st, err
 	}
-	tree, err := k.cfg.Registry.Paths(ctx, k.policy.Permanode)
+	tree, err := k.cfg.Registry.Paths(ctx, pol.Permanode)
 	if err != nil {
 		return st, fmt.Errorf("keeper: fetching kept tree: %w", err)
 	}
@@ -101,12 +106,12 @@ func (k *Keeper) Status(ctx context.Context) (Status, error) {
 		switch {
 		case fst.notCurrent():
 			fs.State = StateLagging
-		case keptVersion(f, fst, tree) && k.cachedOtherRef(f, e.File):
+		case keptVersion(f, fst, tree) && cache.otherRef(f, e.File):
 			fs.State = StateChanged
 		case keptVersion(f, fst, tree):
 			fs.State = StateKept
-			if k.policy.Expire > 0 {
-				fs.ExpireAt = f.mtime.Add(k.policy.Expire)
+			if pol.Expire > 0 {
+				fs.ExpireAt = f.mtime.Add(pol.Expire)
 				if !now.Before(fs.ExpireAt) && len(e.Claims) > 0 {
 					expIdx = append(expIdx, len(st.Files))
 					expRefs = append(expRefs, recoverRefs(e))
@@ -114,18 +119,18 @@ func (k *Keeper) Status(ctx context.Context) (Status, error) {
 			}
 		case laggingVersion(f, fst, tree):
 			fs.State = StateLagging
-		case k.cachedRejected(f):
+		case cache.rejected(f):
 			fs.State = StateLagging
 		default:
 			first := f.mtime
 			if first.After(now) {
 				first = now
 			}
-			if d, ok := k.dirty[f.rel]; ok && d.Before(first) {
+			if d, ok := dirty[f.rel]; ok && d.Before(first) {
 				first = d
 			}
-			keepAt := graceBase(f, first, now).Add(k.policy.Grace)
-			if capAt := first.Add(k.policy.MaxDefer); capAt.Before(keepAt) {
+			keepAt := graceBase(f, first, now).Add(pol.Grace)
+			if capAt := first.Add(pol.MaxDefer); capAt.Before(keepAt) {
 				keepAt = capAt
 			}
 			if now.Before(keepAt) {
@@ -152,7 +157,7 @@ func (k *Keeper) Status(ctx context.Context) (Status, error) {
 			// the content first, and so does this.
 			fs := &st.Files[expIdx[start+i]]
 			f := byPath[fs.Path]
-			ref, err := k.verifyRef(ctx, f)
+			ref, err := k.putRef(ctx, f)
 			switch {
 			case err != nil:
 				// Leave it as kept; the next pass reports the error.
@@ -166,14 +171,30 @@ func (k *Keeper) Status(ctx context.Context) (Status, error) {
 	return st, nil
 }
 
-// cachedOtherRef reports whether this keeper put f's exact mtime and size
-// and got a different ref than want: same version marker, other content.
-func (k *Keeper) cachedOtherRef(f file, want api.BlobRef) bool {
-	c, ok := k.putCache[f.rel]
+// snapshot copies what Status reads, under smu alone, so a running pass
+// does not hold it up. A policy for another archive that the next pass has
+// yet to apply comes with no cache: nothing remembered applies to it.
+func (k *Keeper) snapshot() (api.KeepPolicy, putCache, map[string]time.Time) {
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	pol := k.policyLocked()
+	if pol.Permanode != k.policy.Permanode {
+		return pol, nil, nil
+	}
+	return pol, maps.Clone(k.putCache), maps.Clone(k.dirty)
+}
+
+// putCache is a copy of Keeper.putCache.
+type putCache map[string]cached
+
+// otherRef reports whether this keeper put f's exact mtime and size and
+// got a different ref than want: same version marker, other content.
+func (pc putCache) otherRef(f file, want api.BlobRef) bool {
+	c, ok := pc[f.rel]
 	return ok && c.mtime.Equal(f.mtime) && c.size == f.size && c.ref != want
 }
 
-func (k *Keeper) cachedRejected(f file) bool {
-	c, ok := k.putCache[f.rel]
+func (pc putCache) rejected(f file) bool {
+	c, ok := pc[f.rel]
 	return ok && c.result == api.ClaimRejectedOlder && c.mtime.Equal(f.mtime) && c.size == f.size
 }

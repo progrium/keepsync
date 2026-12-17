@@ -266,7 +266,7 @@ Whether a file is "already kept" or "lagging" is decided by versions when both t
 
 **Excluded from keeping:** Syncthing temp files (`.syncthing.*.tmp`), `.stfolder`, `.stversions`, `.keepsync`, the ignore files themselves, anything matched by `.stignore`, and an optional `.keepignore`. The built-in matcher covers common `.stignore` syntax. Conflict copies are kept like any other file.
 
-**`keep status <folder>`** lists files as in grace (with when they will be kept), due, kept, lagging (the archive has a newer version), changed (the kept version's mtime but different content, so never expired), or expirable. Like expiry, it checks the content of the files it would call expirable. It reports when durability is unknown, and lists the files the last pass failed on, with the error; the node also logs each such error once.
+**`keep status <folder>`** lists files as in grace (with when they will be kept), due, kept, lagging (the archive has a newer version), changed (the kept version's mtime but different content, so never expired), or expirable. Like expiry, it checks the content of the files it would call expirable. It reports when durability is unknown, and lists the files the last pass failed on, with the error; the node also logs each such error once. It answers while a pass is running and does not wait for it: during the first pass of a large folder, which uploads every file, the kept count grows as files are claimed, and the rest show as due.
 
 **Restore.** `keepsync restore <folder> [<path>] [--at <time>] [--to <dir>] [--force] [--deleted]` reads kept files back from the server over tailcat, including expired ones:
 
