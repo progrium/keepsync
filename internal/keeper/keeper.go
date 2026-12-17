@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -250,7 +251,7 @@ func (k *Keeper) Pass(ctx context.Context) (Report, error) {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		k.keepOne(ctx, f, tree, now, false, &rep)
+		k.keepOne(ctx, f, tree, now, keepDue, &rep)
 	}
 	// A missing file is never translated into a delete; only forget it.
 	for rel := range k.dirty {
@@ -310,9 +311,60 @@ func (k *Keeper) KeepNow(ctx context.Context, rels ...string) (Report, error) {
 			rep.Errors = append(rep.Errors, fmt.Errorf("keeper: %s is not a regular file", rel))
 			continue
 		}
-		k.keepOne(ctx, file{rel: rel, abs: abs, mtime: fi.ModTime(), size: fi.Size(), mode: fi.Mode().Perm()}, tree, now, true, &rep)
+		k.keepOne(ctx, file{rel: rel, abs: abs, mtime: fi.ModTime(), size: fi.Size(), mode: fi.Mode().Perm()}, tree, now, keepForce, &rep)
 	}
 	return rep, nil
+}
+
+// KeepAllNow keeps every unkept file at or under prefix now, skipping
+// grace and max-defer: prefix is a file or directory relative to the
+// folder, or "" for the whole folder. Unlike KeepNow it walks, so excluded
+// files are skipped, and it never claims a version older than the kept
+// one; such files are reported lagging. It works on any member node and
+// waits for a pass that is already running. It returns how many files
+// matched prefix; one that matched and is in none of the report's lists
+// was already kept.
+func (k *Keeper) KeepAllNow(ctx context.Context, prefix string) (Report, int, error) {
+	var rep Report
+	prefix = filepath.ToSlash(filepath.Clean(filepath.FromSlash(prefix)))
+	if prefix == "." {
+		prefix = ""
+	} else if !filepath.IsLocal(filepath.FromSlash(prefix)) {
+		return rep, 0, fmt.Errorf("keeper: path %q is outside the folder", prefix)
+	}
+	prefix = archivePath(prefix)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return rep, 0, err // gave up while a pass ran
+	}
+	if err := k.checkMappingLocked(); err != nil {
+		return rep, 0, err
+	}
+	files, err := k.walk()
+	if err != nil {
+		return rep, 0, err
+	}
+	tree, err := k.cfg.Registry.Paths(ctx, k.policy.Permanode)
+	if err != nil {
+		return rep, 0, fmt.Errorf("keeper: fetching kept tree: %w", err)
+	}
+	now := k.cfg.Clock.Now()
+	n := 0
+	for _, f := range files {
+		if prefix != "" && f.rel != prefix && !strings.HasPrefix(f.rel, prefix+"/") {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return rep, n, err
+		}
+		n++
+		k.keepOne(ctx, f, tree, now, keepEager, &rep)
+	}
+	if n == 0 && prefix != "" {
+		return rep, 0, fmt.Errorf("keeper: no file to keep at %s (missing, excluded, or not a regular file)", prefix)
+	}
+	return rep, n, nil
 }
 
 // checkMappingLocked refuses to run when .keepsync names a different
@@ -396,7 +448,16 @@ func (k *Keeper) walk() ([]file, error) {
 	return files, err
 }
 
-func (k *Keeper) keepOne(ctx context.Context, f file, tree map[string]api.PathEntry, now time.Time, force bool, rep *Report) {
+// keepMode is how keepOne treats a file that is not kept yet.
+type keepMode int
+
+const (
+	keepDue   keepMode = iota // a pass: only past grace or max-defer
+	keepEager                 // keep now: skip grace and max-defer
+	keepForce                 // the conflict hook: also claim a version older than the kept one
+)
+
+func (k *Keeper) keepOne(ctx context.Context, f file, tree map[string]api.PathEntry, now time.Time, mode keepMode, rep *Report) {
 	st := k.fileState(f.rel)
 	if st.notCurrent() {
 		// A node that is behind must not claim its stale copy.
@@ -411,9 +472,9 @@ func (k *Keeper) keepOne(ctx context.Context, f file, tree map[string]api.PathEn
 		// Back on disk after being marked gone (a restore): the content is
 		// already archived, so claim it again now, skipping grace, to tell
 		// the server it is back. The server clears the mark.
-		force = true
+		mode = keepForce
 	}
-	if laggingVersion(f, st, tree) && !force {
+	if laggingVersion(f, st, tree) && mode != keepForce {
 		rep.Lagging = append(rep.Lagging, f.rel)
 		return
 	}
@@ -425,7 +486,7 @@ func (k *Keeper) keepOne(ctx context.Context, f file, tree map[string]api.PathEn
 	}
 
 	forced := false
-	if !force {
+	if mode == keepDue {
 		first := k.firstSeen(f, now)
 		switch {
 		case now.Sub(graceBase(f, first, now)) >= k.policy.Grace:
