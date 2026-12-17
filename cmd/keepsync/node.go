@@ -543,7 +543,7 @@ func (e *env) keep(args []string) error {
 	fs.Var(durationFlag{&p.Grace}, "grace", "unmodified this long before a file is kept (default 48h)")
 	fs.Var(durationFlag{&p.MaxDefer}, "max-defer", "keep files that never settle after this long (default 7d)")
 	fs.Var(durationFlag{&p.Expire}, "expire", "remove from sync once unmodified this long and durable (default: never)")
-	pos, err := parse(fs, args, 1, 1, "<folder> [--grace 48h] [--max-defer 7d] [--expire 30d]")
+	pos, err := parse(fs, args, 1, 1, "<folder> [--grace <dur>] [--max-defer <dur>] [--expire <dur>] (defaults: grace 48h, max-defer 7d, and expire never)")
 	if err != nil {
 		return err
 	}

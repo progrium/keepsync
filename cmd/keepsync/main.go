@@ -47,8 +47,9 @@ Node:
   folder status <name> [-v]            sync progress here and on each peer;
                                        -v lists the files still needed
   folder rm <name>                     stop syncing a folder here (files stay)
-  keep <folder> [--grace 48h] [--max-defer 7d] [--expire 30d]
-                                       mark a folder kept
+  keep <folder> [--grace <dur>] [--max-defer <dur>] [--expire <dur>]
+                                       mark a folder kept; defaults are grace
+                                       48h, max-defer 7d, and expire never
   keep status <folder> [-v]            files in grace, kept, expirable
   unkeep <folder>                      stop keeping a folder; the archive stays
   conflicts                            list conflict copies and hook state
