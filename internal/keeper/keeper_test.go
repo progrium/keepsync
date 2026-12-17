@@ -714,3 +714,90 @@ func TestKeepsNFCPath(t *testing.T) {
 		t.Fatalf("kept again: %+v", rep)
 	}
 }
+
+// blockingPutter holds every put of a file named block until release is
+// closed, like a slow upload during the first pass of a large folder.
+type blockingPutter struct {
+	api.BlobPutter
+	block   string
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingPutter) PutFile(ctx context.Context, path string) (api.BlobRef, error) {
+	if filepath.Base(path) == p.block {
+		select {
+		case p.started <- struct{}{}:
+		default:
+		}
+		<-p.release
+	}
+	return p.BlobPutter.PutFile(ctx, path)
+}
+
+// TestStatusDuringPass checks that keep status, IsKeeper, and SetPolicy
+// answer while a pass is uploading, instead of waiting for the whole pass:
+// the first pass of a large new folder uploads every file, and status sat
+// there until it finished.
+func TestStatusDuringPass(t *testing.T) {
+	e := newEnv(t)
+	bp := &blockingPutter{BlobPutter: e.pk, block: "b.txt", started: make(chan struct{}, 1), release: make(chan struct{})}
+	k, err := New(Config{
+		Folder: "docs", FolderID: "fake-docs", Dir: e.dir, Self: "nodekey:a", Policy: e.policy,
+		Registry: e.client, Putter: bp, Clock: e.clock, Syncer: e.scans,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.k = k
+	e.write("a.txt", "a", 3*day)
+	e.write("b.txt", "b", 3*day)
+	e.write("c.txt", "c", 3*day)
+	passDone := make(chan Report, 1)
+	go func() {
+		rep, _ := k.Pass(e.ctx)
+		passDone <- rep
+	}()
+	<-bp.started
+
+	done := make(chan struct{})
+	var st Status
+	go func() {
+		defer close(done)
+		st, err = k.Status(e.ctx)
+		if !k.IsKeeper() {
+			t.Error("not a keeper")
+		}
+		p := e.policy
+		p.Grace = 24 * hour
+		if err := k.SetPolicy(p); err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		close(bp.release)
+		t.Fatal("status waited for the pass to finish")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]State{}
+	for _, f := range st.Files {
+		got[f.Path] = f.State
+	}
+	want := map[string]State{"a.txt": StateKept, "b.txt": StateDue, "c.txt": StateDue}
+	for p, s := range want {
+		if got[p] != s {
+			t.Errorf("%s: %s, want %s", p, got[p], s)
+		}
+	}
+	close(bp.release)
+	if rep := <-passDone; len(rep.Kept) != 3 {
+		t.Fatalf("pass kept %v", rep.Kept)
+	}
+	if g := k.Policy().Grace; g != 24*hour {
+		t.Fatalf("grace %v after SetPolicy during a pass", g)
+	}
+}

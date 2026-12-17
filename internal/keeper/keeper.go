@@ -65,8 +65,20 @@ const durableBatch = 100 // files per Durable request (a few refs each)
 type Keeper struct {
 	cfg Config
 
-	mu     sync.Mutex // serializes passes; guards everything below
+	// mu serializes passes (Pass and KeepNow) and guards everything below.
+	// A pass holds it for as long as it uploads, which on the first pass of
+	// a large folder is hours, so nothing that answers a user takes it.
+	mu sync.Mutex
+	// smu guards writes to policy, dirty, and putCache, the fields Status
+	// reads: a write holds mu and smu, a read holds either. Status takes
+	// only smu, briefly, so it answers while a pass runs. smu is never
+	// held across I/O.
+	smu    sync.Mutex
 	policy api.KeepPolicy
+	// next is a policy SetPolicy received while a pass may be running.
+	// The next pass (or KeepNow) applies it before it starts. Guarded by
+	// smu alone.
+	next *api.KeepPolicy
 	// dirty holds, per path with an unkept version, the earliest mtime seen
 	// for that unkept version. max-defer is measured from it, so a file that
 	// is rewritten so often that it never settles is still kept.
@@ -135,13 +147,28 @@ func New(cfg Config) (*Keeper, error) {
 }
 
 // SetPolicy replaces the policy, for example when the registry reassigns
-// keepers. An invalid policy is rejected and the old one stays.
+// keepers. An invalid policy is rejected and the old one stays. It does
+// not wait for a running pass: the next pass starts with the new policy.
 func (k *Keeper) SetPolicy(p api.KeepPolicy) error {
 	if err := ValidatePolicy(p); err != nil {
 		return err
 	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	k.next = &p
+	return nil
+}
+
+// applyPolicyLocked installs the policy SetPolicy received, if any. The
+// caller holds mu.
+func (k *Keeper) applyPolicyLocked() {
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	if k.next == nil {
+		return
+	}
+	p := *k.next
+	k.next = nil
 	if p.Permanode != k.policy.Permanode {
 		// A different archive: nothing we remember applies to it.
 		k.dirty = map[string]time.Time{}
@@ -149,26 +176,36 @@ func (k *Keeper) SetPolicy(p api.KeepPolicy) error {
 		k.unmarked = map[string]api.BlobRef{}
 	}
 	k.policy = p
-	return nil
 }
 
-// Policy returns the current policy.
+// Policy returns the current policy, including one SetPolicy received
+// that the next pass has yet to apply.
 func (k *Keeper) Policy() api.KeepPolicy {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	return k.policyLocked()
+}
+
+// policyLocked is Policy for a caller that holds smu.
+func (k *Keeper) policyLocked() api.KeepPolicy {
+	if k.next != nil {
+		return *k.next
+	}
 	return k.policy
 }
 
 // IsKeeper reports whether this node is one of the folder's keepers.
 func (k *Keeper) IsKeeper() bool {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return k.isKeeperLocked()
+	return isKeeper(k.Policy(), k.cfg.Self)
 }
 
 func (k *Keeper) isKeeperLocked() bool {
-	for _, n := range k.policy.Keepers {
-		if n == k.cfg.Self {
+	return isKeeper(k.policy, k.cfg.Self)
+}
+
+func isKeeper(p api.KeepPolicy, self api.NodeKey) bool {
+	for _, n := range p.Keepers {
+		if n == self {
 			return true
 		}
 	}
@@ -227,6 +264,7 @@ type file struct {
 func (k *Keeper) Pass(ctx context.Context) (Report, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	k.applyPolicyLocked()
 	var rep Report
 	if !k.isKeeperLocked() {
 		rep.Skipped = true
@@ -253,6 +291,7 @@ func (k *Keeper) Pass(ctx context.Context) (Report, error) {
 		k.keepOne(ctx, f, tree, now, false, &rep)
 	}
 	// A missing file is never translated into a delete; only forget it.
+	k.smu.Lock()
 	for rel := range k.dirty {
 		if !seen[rel] {
 			delete(k.dirty, rel)
@@ -263,6 +302,7 @@ func (k *Keeper) Pass(ctx context.Context) (Report, error) {
 			delete(k.putCache, rel)
 		}
 	}
+	k.smu.Unlock()
 	k.confirm(ctx, files, tree, now, &rep)
 	if k.policy.Expire > 0 {
 		k.expire(ctx, files, tree, now, &rep)
@@ -276,6 +316,7 @@ func (k *Keeper) Pass(ctx context.Context) (Report, error) {
 func (k *Keeper) KeepNow(ctx context.Context, rels ...string) (Report, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	k.applyPolicyLocked()
 	var rep Report
 	if err := k.checkMappingLocked(); err != nil {
 		return rep, err
@@ -404,7 +445,7 @@ func (k *Keeper) keepOne(ctx context.Context, f file, tree map[string]api.PathEn
 		return
 	}
 	if keptVersion(f, st, tree) {
-		delete(k.dirty, f.rel)
+		k.forgetDirty(f.rel)
 		if tree[f.rel].Gone == api.GoneNone {
 			return
 		}
@@ -459,7 +500,7 @@ func (k *Keeper) keepOne(ctx context.Context, f file, tree map[string]api.PathEn
 		rep.Errors = append(rep.Errors, fmt.Errorf("keeper: claim %s: %w", f.rel, err))
 		return
 	}
-	k.putCache[f.rel] = cached{mtime: f.mtime, size: f.size, ref: ref, result: res}
+	k.cache(f, ref, res)
 	switch res {
 	case api.ClaimWritten, api.ClaimUnchanged:
 		// The claim ref is unknown until the next Paths fetch, which keeps
@@ -467,7 +508,7 @@ func (k *Keeper) keepOne(ctx context.Context, f file, tree map[string]api.PathEn
 		if e, ok := tree[f.rel]; !ok || e.File != ref || !e.ModTime.Equal(f.mtime) {
 			tree[f.rel] = api.PathEntry{File: ref, ModTime: f.mtime, Version: st.Version}
 		}
-		delete(k.dirty, f.rel)
+		k.forgetDirty(f.rel)
 		k.unconfirmed[f.rel] = &keptFile{mtime: f.mtime, size: f.size, ref: ref, kept: now, next: now, wait: k.cfg.Interval}
 		rep.Kept = append(rep.Kept, f.rel)
 		if forced {
@@ -558,10 +599,10 @@ func (k *Keeper) firstSeen(f file, now time.Time) time.Time {
 		if first.After(now) {
 			first = now // a future mtime counts from when it was first seen
 		}
-		k.dirty[f.rel] = first
+		k.setDirty(f.rel, first)
 	case f.mtime.Before(first):
 		first = f.mtime
-		k.dirty[f.rel] = first
+		k.setDirty(f.rel, first)
 	}
 	return first
 }
@@ -768,8 +809,20 @@ func (k *Keeper) allDurable(ctx context.Context, groups [][]api.BlobRef) ([]bool
 // verifyRef returns the file's blobref by putting it again (the server
 // already has a kept version, so nothing is re-sent). It never trusts the
 // put cache: an in-place edit that keeps size and mtime would match the
-// cache and then be deleted by expiry (docs/design.md, Edge cases).
+// cache and then be deleted by expiry (docs/design.md, Edge cases). The
+// caller holds mu.
 func (k *Keeper) verifyRef(ctx context.Context, f file) (api.BlobRef, error) {
+	ref, err := k.putRef(ctx, f)
+	if err != nil {
+		return "", err
+	}
+	k.cache(f, ref, api.ClaimUnchanged)
+	return ref, nil
+}
+
+// putRef is verifyRef without recording the result, for Status, which
+// does not hold mu.
+func (k *Keeper) putRef(ctx context.Context, f file) (api.BlobRef, error) {
 	ref, err := k.cfg.Putter.PutFile(ctx, f.abs)
 	if err != nil {
 		return "", err
@@ -777,8 +830,27 @@ func (k *Keeper) verifyRef(ctx context.Context, f file) (api.BlobRef, error) {
 	if fi, err := os.Lstat(f.abs); err != nil || !fi.ModTime().Equal(f.mtime) || fi.Size() != f.size {
 		return "", errors.New("file changed while verifying")
 	}
-	k.putCache[f.rel] = cached{mtime: f.mtime, size: f.size, ref: ref, result: api.ClaimUnchanged}
 	return ref, nil
+}
+
+// cache records what putting f returned. The caller holds mu.
+func (k *Keeper) cache(f file, ref api.BlobRef, res api.ClaimResult) {
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	k.putCache[f.rel] = cached{mtime: f.mtime, size: f.size, ref: ref, result: res}
+}
+
+// setDirty and forgetDirty change dirty. The caller holds mu.
+func (k *Keeper) setDirty(rel string, first time.Time) {
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	k.dirty[rel] = first
+}
+
+func (k *Keeper) forgetDirty(rel string) {
+	k.smu.Lock()
+	defer k.smu.Unlock()
+	delete(k.dirty, rel)
 }
 
 // remove deletes the file if it is still the version that was verified.
@@ -796,8 +868,10 @@ func (k *Keeper) remove(ctx context.Context, f file) error {
 	if err := os.Remove(f.abs); err != nil {
 		return err
 	}
+	k.smu.Lock()
 	delete(k.putCache, f.rel)
 	delete(k.dirty, f.rel)
+	k.smu.Unlock()
 	k.logf("keeper %s: expired %s", k.cfg.Folder, f.rel)
 	if k.cfg.Scanner != nil && k.cfg.FolderID != "" {
 		if err := k.cfg.Scanner.Scan(ctx, k.cfg.FolderID, f.rel); err != nil {
