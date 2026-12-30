@@ -714,3 +714,51 @@ func TestKeepsNFCPath(t *testing.T) {
 		t.Fatalf("kept again: %+v", rep)
 	}
 }
+
+// TestKeepAllNow checks that keep now keeps files still in grace, only
+// under the path given, skips excluded files, and never claims a copy
+// older than the kept one.
+func TestKeepAllNow(t *testing.T) {
+	e := newEnv(t)
+	os.WriteFile(filepath.Join(e.dir, KeepIgnoreFile), []byte("scratch/\n"), 0o644)
+	e.write("notes/a.txt", "a", hour)            // in grace
+	e.write("notes/sub/b.txt", "b", time.Minute) // in grace
+	e.write("notesx.txt", "x", hour)             // shares the prefix, not the directory
+	e.write("scratch/c.txt", "c", hour)          // excluded
+	e.write("old.txt", "o", 3*day)               // due anyway
+	ref, _ := e.pk.PutFile(e.ctx, filepath.Join(e.dir, MappingFile))
+	e.pk.ClaimPath(e.ctx, api.PathClaim{Permanode: e.policy.Permanode, Path: "notes/lag.txt", File: ref, ModTime: e.clock.Now().Add(-time.Minute)})
+	e.write("notes/lag.txt", "older", hour) // the archive has a newer version
+
+	rep, n, err := e.k.KeepAllNow(e.ctx, "notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 || !slices.Equal(rep.Kept, []string{"notes/a.txt", "notes/sub/b.txt"}) || !slices.Equal(rep.Lagging, []string{"notes/lag.txt"}) || len(rep.Errors) != 0 {
+		t.Fatalf("files %d, report %+v", n, rep)
+	}
+	if tr := e.tree(); tr["notesx.txt"].File != "" || tr["old.txt"].File != "" {
+		t.Fatal("kept a file outside notes/")
+	}
+
+	// Again: nothing left to keep under notes/.
+	if rep, n, _ = e.k.KeepAllNow(e.ctx, "notes/"); n != 3 || len(rep.Kept) != 0 {
+		t.Fatalf("second run: files %d, report %+v", n, rep)
+	}
+	// The whole folder: the rest, but not the excluded file.
+	rep, _, err = e.k.KeepAllNow(e.ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rep.Kept, []string{"notesx.txt", "old.txt"}) {
+		t.Fatalf("whole folder kept %v", rep.Kept)
+	}
+	for _, p := range []string{"scratch/c.txt", "scratch", "missing.txt"} {
+		if _, _, err := e.k.KeepAllNow(e.ctx, p); err == nil {
+			t.Errorf("%s: no error", p)
+		}
+	}
+	if _, _, err := e.k.KeepAllNow(e.ctx, "../x"); err == nil {
+		t.Error("../x: no error")
+	}
+}

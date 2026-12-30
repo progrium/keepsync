@@ -27,6 +27,7 @@ const (
 	MethodFolderStat = "folder.status"
 	MethodKeep       = "keep"
 	MethodKeepStatus = "keep.status"
+	MethodKeepNow    = "keep.now"
 	MethodRestore    = "restore"
 	MethodGateway    = "gateway"
 	MethodUnkeep     = "unkeep"
@@ -71,6 +72,22 @@ type KeepParams struct {
 type KeepResult struct {
 	Permanode api.BlobRef    `json:"permanode"`
 	Policy    api.KeepPolicy `json:"policy"`
+}
+
+// KeepNowParams is the body of MethodKeepNow. An empty Path keeps the
+// whole folder; otherwise Path is a file or directory relative to it.
+type KeepNowParams struct {
+	Folder string `json:"folder"`
+	Path   string `json:"path,omitempty"`
+}
+
+// KeepNowResult is the result of MethodKeepNow. Files counts the files
+// considered; those in none of the lists were already kept.
+type KeepNowResult struct {
+	Files   int      `json:"files"`
+	Kept    []string `json:"kept,omitempty"`
+	Lagging []string `json:"lagging,omitempty"`
+	Errors  []string `json:"errors,omitempty"`
 }
 
 // FolderInfo is one folder in MethodFolderLs and MethodStatus.
@@ -437,6 +454,34 @@ func (n *Node) handlers() {
 		}
 		return n.keepStatus(ctx, p.Name)
 	})
+	ctl.HandleFunc(n.ctl, MethodKeepNow, func(ctx context.Context, p KeepNowParams) (any, error) {
+		if err := ready(); err != nil {
+			return nil, err
+		}
+		return n.keepNow(ctx, p)
+	})
+}
+
+// keepNow is MethodKeepNow.
+func (n *Node) keepNow(ctx context.Context, p KeepNowParams) (KeepNowResult, error) {
+	if _, err := n.localFolder(p.Folder); err != nil {
+		return KeepNowResult{}, err
+	}
+	n.mu.Lock()
+	k := n.keepers[p.Folder]
+	n.mu.Unlock()
+	if k == nil {
+		return KeepNowResult{}, n.notKept(p.Folder)
+	}
+	rep, files, err := k.k.KeepAllNow(ctx, p.Path)
+	if err != nil {
+		return KeepNowResult{}, err
+	}
+	out := KeepNowResult{Files: files, Kept: rep.Kept, Lagging: rep.Lagging}
+	for _, e := range rep.Errors {
+		out.Errors = append(out.Errors, e.Error())
+	}
+	return out, nil
 }
 
 // keepStatus is MethodKeepStatus.

@@ -268,6 +268,8 @@ Whether a file is "already kept" or "lagging" is decided by versions when both t
 
 **`keep status <folder>`** lists files as in grace (with when they will be kept), due, kept, lagging (the archive has a newer version), changed (the kept version's mtime but different content, so never expired), or expirable. Like expiry, it checks the content of the files it would call expirable. It reports when durability is unknown, and lists the files the last pass failed on, with the error; the node also logs each such error once.
 
+**`keep now <folder> [<path>]`** keeps every unkept file in the folder, or at or under a path relative to it, at once, skipping grace and max-defer. It walks like a pass, so excluded files are skipped, and like a pass it does not claim a file this node is lagging on. It works on any member node, not only keepers, and waits for a pass already running on the node. It reports how many files it kept, how many were already kept, which are lagging, and which failed.
+
 **Restore.** `keepsync restore <folder> [<path>] [--at <time>] [--to <dir>] [--force] [--deleted]` reads kept files back from the server over tailcat, including expired ones:
 
 - It reads the current tree, or the tree as of `--at`. `--at` is when the server kept a version, not a file mtime. It takes RFC 3339, `YYYY-MM-DD[ HH:MM]` in local time, or an age such as `3d` or `12h`.
@@ -387,6 +389,7 @@ perkeepd runs once per process, so a live server, a recovered server, and a dril
 | `folder status <name> [-v] [-n 100]` | Node | One folder's sync state, what this node needs, each peer's completion, path, and traffic; `-v` lists needed files. |
 | `keep <folder> [--grace] [--max-defer] [--expire]` | Node | Marks a folder kept. Creates the permanode and `.keepsync`. |
 | `keep status <folder> [-v]` | Node | Files in grace, kept, lagging, and expirable. |
+| `keep now <folder> [<path>]` | Node | Keeps unkept files now, skipping grace and max-defer. |
 | `unkeep <folder>` | Node | Stops keeping a folder on every node. The archive stays. |
 | `restore <folder> [<path>] [--at] [--to] [--force] [--deleted]` | Node | Pulls kept files back, including expired ones, and from unkept folders. |
 | `conflicts` / `conflicts resolve <path>` | Node | Lists conflict copies and hook state, or runs the hook now. |

@@ -561,6 +561,43 @@ func (e *env) keep(args []string) error {
 	return nil
 }
 
+func (e *env) keepNow(args []string) error {
+	fs := newFlags(e, "keep now")
+	pos, err := parse(fs, args, 1, 2, "<folder> [<path>]")
+	if err != nil {
+		return err
+	}
+	p := node.KeepNowParams{Folder: pos[0]}
+	if len(pos) == 2 {
+		p.Path = pos[1]
+	}
+	// Uploading a whole folder can take hours, so there is no timeout;
+	// Ctrl-C stops it, and what was kept by then stays kept.
+	fmt.Fprintf(e.stderr, "keeping %s now (after any keep pass already running; Ctrl-C stops, and what is kept stays kept)\n", p.Folder)
+	ctx, cancel := signalContext()
+	defer cancel()
+	var res node.KeepNowResult
+	sock := (&config.Node{Dir: e.nodeDir()}).SocketPath()
+	if err := ctl.Call(ctx, sock, node.MethodKeepNow, p, &res); err != nil {
+		if isNotRunning(err) {
+			return fmt.Errorf("the node is not running (start it with `keepsync node run`): %w", err)
+		}
+		return err
+	}
+	for _, f := range res.Lagging {
+		fmt.Fprintf(e.stdout, "lagging   %s (the archive has a newer version)\n", f)
+	}
+	for _, msg := range res.Errors {
+		fmt.Fprintf(e.stdout, "error     %s\n", msg)
+	}
+	already := res.Files - len(res.Kept) - len(res.Lagging) - len(res.Errors)
+	fmt.Fprintf(e.stdout, "%d kept now, %d already kept, %d lagging, %d errors\n", len(res.Kept), already, len(res.Lagging), len(res.Errors))
+	if len(res.Errors) > 0 {
+		return errors.New("some files were not kept")
+	}
+	return nil
+}
+
 func (e *env) keepStatus(args []string) error {
 	fs := newFlags(e, "keep status")
 	verbose := fs.Bool("v", false, "list every file")
